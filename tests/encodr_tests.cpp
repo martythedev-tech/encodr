@@ -293,7 +293,7 @@ private slots:
         const Command cmd = buildCommand(copy, prores, "/x/CLIP0001.MOV", "/y/out.mov", 10.0, 15.0,
                                          "/tmp/pv.jpg", "/tmp/sv.jpg");
         const QString joined = cmd.arguments.join(' ');
-        QVERIFY(joined.contains("-ss 10.000 -i /x/CLIP0001.MOV -t 15.000"));
+        QVERIFY(joined.contains("-ss 10.000 -t 15.000 -i /x/CLIP0001.MOV"));
         QVERIFY(joined.contains("-map 0:V:0 -c:v copy"));
         QVERIFY(joined.contains("-map 0:a:0 -map 0:a:1 -c:a copy"));    // mono tracks stay as they are
         QVERIFY(!joined.contains("-filter_complex"));                    // nothing decoded, no previews
@@ -1292,7 +1292,7 @@ private slots:
         p.loudness = "ebu";
         QCOMPARE(audioStreamCount(p, info), 1);
         const QString measure = loudnessArguments(p, info, "/x/in.mov", 0, 5, 10).join(' ');
-        QVERIFY2(measure.contains("-ss 5.000 -i /x/in.mov -t 10.000"), qPrintable(measure));
+        QVERIFY2(measure.contains("-ss 5.000 -t 10.000 -i /x/in.mov"), qPrintable(measure));
         QVERIFY(measure.contains("[0:a:0][0:a:1]join=inputs=2:channel_layout=stereo,loudnorm=I=-23:TP=-1:LRA=11:print_format=json[m]"));
 
         const Command cmd = buildCommand(p, info, "/x/in.mov", "/y/out.mp4", -1, -1, {}, {}, {m});
@@ -1633,7 +1633,7 @@ private slots:
         out.pixelFormat = "yuv420p";
         QString joined = quality::measureArguments(quality::Tool::LibVmaf, p, source, "/x/in.mov", 10, 20, "/y/out.mp4", out,
                                                    "/c/q.json", 8, 2).join(' ');
-        QVERIFY2(joined.contains("-ss 10.000 -i /x/in.mov -t 20.000 -i /y/out.mp4"), qPrintable(joined));
+        QVERIFY2(joined.contains("-ss 10.000 -t 20.000 -i /x/in.mov -i /y/out.mp4"), qPrintable(joined));
         // The same colour tags on both sides, so ffmpeg converts neither.
         const QString tags = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,";
         QVERIFY2(joined.contains("[0:v:0]crop=1280:640:0:40[ref];[ref]" + tags + "setpts=PTS-STARTPTS,fps=25/1,scale=1280:640:flags=bicubic,"
@@ -1745,6 +1745,52 @@ private slots:
         job.showFinishedAt(1.0);
         QVERIFY(still.wait(20000));
         QCOMPARE(QImage(job.finishedStill()).size(), QSize(320, 140));
+    }
+
+    // A trimmed copy is measured against the same part of the source. The
+    // source's -t used to follow its -i, so ffmpeg gave it to the converted
+    // copy instead: the whole source was compared, every second past the
+    // copy's end scored 0, and a fine 2 s copy of a 6 s clip averaged ~30.
+    void qualityCheckTrimmed() {
+        if (!hasTool("ffmpeg") || !hasTool("ffprobe"))
+            QSKIP("ffmpeg is not installed");
+        QTemporaryDir dir;
+        QProcess make;
+        make.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=6",
+                              "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p", dir.filePath("src.mov")});
+        QVERIFY(make.waitForFinished(30000));
+        QCOMPARE(make.exitCode(), 0);
+
+        Job job(1, dir.filePath("src.mov"));
+        Preset p = presetNamed("review");
+        p.speed = "ultrafast";
+        job.setPreset(p);
+        job.setOutputFolder(dir.filePath("out"));
+        job.probe();
+        QTRY_VERIFY_WITH_TIMEOUT(job.state() == "ready", 15000);
+        job.setTrim(0, 2);    // from the start, as `encodr convert --trim 0-2` does
+        QVERIFY(job.trimmed());
+        QSignalSpy finished(&job, &Job::finished);
+        QVERIFY(job.start());
+        QVERIFY(finished.wait(60000));
+        QVERIFY2(finished.first().first().toBool(), qPrintable(job.message()));
+
+        QStringList tools{"ssim"};
+        QProcess filters;
+        filters.start("ffmpeg", {"-hide_banner", "-filters"});
+        filters.waitForFinished(10000);
+        if (filters.readAllStandardOutput().contains(" libvmaf "))
+            tools << "libvmaf";
+        for (const QString &tool : tools) {
+            qputenv("ENCODR_QUALITY_TOOL", tool.toUtf8());
+            job.checkQuality();
+            QTRY_VERIFY_WITH_TIMEOUT(job.qualityState() != "checking", 60000);
+            QVERIFY2(job.qualityState() == "done", qPrintable(tool + ": " + job.qualityStep()));
+            const QVariantMap q = job.quality();
+            QVERIFY2(q.value("mean").toDouble() > 90, qPrintable(tool + " mean " + q.value("mean").toString()));
+            QVERIFY2(q.value("min").toDouble() > 50, qPrintable(tool + " min " + q.value("min").toString()));
+        }
+        qunsetenv("ENCODR_QUALITY_TOOL");
     }
 
     // An HD copy is labelled BT.709 and an untagged source isn't. In one

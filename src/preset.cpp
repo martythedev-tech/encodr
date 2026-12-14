@@ -628,12 +628,15 @@ QStringList inputArguments(const Preset &p, const MediaInfo &info, const QString
         a << colourFixArguments(info);
     if (start >= 0)
         a << "-ss" << QString::number(start, 'f', 3);
+    // -t before -i: an input option, so it cuts this file. After it, ffmpeg
+    // gives -t to the next file named, which in a quality check is the
+    // converted copy: the source then ran to its end and the score sank.
+    if (length > 0)
+        a << "-t" << QString::number(length, 'f', 3);
     if (p.joins())
         a << "-f" << "concat" << "-safe" << "0" << "-i" << p.joinList;
     else
         a << "-i" << input;
-    if (length > 0)
-        a << "-t" << QString::number(length, 'f', 3);
     return a;
 }
 
